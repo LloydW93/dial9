@@ -16,7 +16,11 @@ rustc-args = ["--cfg", "tokio_unstable", "-C", "force-frame-pointers=yes"]
 all-features = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(shuttle)", "cfg(iai_enabled)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(shuttle)",
+    "cfg(iai_enabled)",
+    "cfg(tokio_unstable)",
+] }
 
 [dependencies]
 tokio = { version = "1.52.0", features = [

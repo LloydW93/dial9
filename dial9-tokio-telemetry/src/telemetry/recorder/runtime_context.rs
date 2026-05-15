@@ -90,6 +90,7 @@ impl RuntimeContext {
     }
 
     /// Local queue depth for a worker in this runtime.
+    #[cfg(tokio_unstable)]
     fn local_queue_depth(&self, worker_index: usize) -> usize {
         self.metrics_and_base
             .get()
@@ -97,7 +98,14 @@ impl RuntimeContext {
             .unwrap_or(0)
     }
 
+    /// Local queue depth is not available without Tokio's unstable metrics.
+    #[cfg(not(tokio_unstable))]
+    fn local_queue_depth(&self, _worker_index: usize) -> usize {
+        0
+    }
+
     /// Resolve the current thread's global worker ID using `tokio::runtime::worker_index()`.
+    #[cfg(tokio_unstable)]
     fn resolve_worker(&self, shared: &SharedState) -> Option<(WorkerId, usize)> {
         let local_index = tokio::runtime::worker_index()?;
         let (_, base) = self.metrics_and_base.get()?;
@@ -113,6 +121,12 @@ impl RuntimeContext {
         let _ = shared;
 
         Some((WorkerId::from(global_id as usize), local_index))
+    }
+
+    /// Worker identity is not available without Tokio's unstable runtime hooks.
+    #[cfg(not(tokio_unstable))]
+    fn resolve_worker(&self, _shared: &SharedState) -> Option<(WorkerId, usize)> {
+        None
     }
 }
 

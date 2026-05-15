@@ -204,10 +204,24 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
         }
     }
 
-    // ── Global: ≥90 % of all CPU samples must fall within a burn window ───
-    // With correct clocks, nearly 100 % will. With a 25 ms offset, many spill.
-    let total = cpu_ts.len();
-    let in_any_window = cpu_ts
+    // ── Global: ≥90 % of worker CPU samples must fall within a burn window ─
+    // The profiler is process-wide, so it can also capture flush/background
+    // threads outside the workload. Restrict this ratio to runtime worker
+    // samples; with correct clocks, nearly 100 % will be in the burn windows.
+    // With a 25 ms offset, many still spill.
+    let worker_cpu_ts: Vec<u64> = cpu_samples
+        .iter()
+        .filter_map(|&(t, worker_id)| {
+            (worker_id != WorkerId::UNKNOWN && worker_id.as_u64() < num_workers as u64).then_some(t)
+        })
+        .collect();
+    assert!(
+        !worker_cpu_ts.is_empty(),
+        "expected CPU profile samples attributed to runtime workers"
+    );
+
+    let total = worker_cpu_ts.len();
+    let in_any_window = worker_cpu_ts
         .iter()
         .filter(|&&t| {
             windows

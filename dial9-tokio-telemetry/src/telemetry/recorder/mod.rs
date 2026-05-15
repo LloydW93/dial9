@@ -9,14 +9,19 @@ pub(crate) use runtime_context::poll_start_ts_or_now;
 pub(crate) use shared_state::SharedState;
 
 use event_writer::EventWriter;
+#[cfg(tokio_unstable)]
 use runtime_context::{make_poll_end, make_poll_start, make_worker_park, make_worker_unpark};
 
 use crate::metrics::{FlushMetrics, Operation, TlDrainMetrics};
 use crate::primitives::sync::Arc;
 use crate::primitives::sync::atomic::Ordering;
 use crate::rate_limit::rate_limited;
+#[cfg(tokio_unstable)]
+use crate::telemetry::TokioRuntimeHooks;
 use crate::telemetry::buffer;
+#[cfg(tokio_unstable)]
 use crate::telemetry::format::TaskTerminateEvent;
+#[cfg(tokio_unstable)]
 use crate::telemetry::task_metadata::TaskId;
 use crate::telemetry::writer::{RotatingWriter, TraceWriter};
 use metrique::timers::Timer;
@@ -141,7 +146,7 @@ fn flush_once(
     }
 }
 
-/// Register telemetry callbacks on a runtime builder.
+/// Append telemetry callbacks to a composed Tokio runtime hook collection.
 /// Closures capture `Arc<RuntimeContext>` (runtime-specific) and `Arc<SharedState>` (recording core).
 ///
 /// # Worker ID resolution
@@ -152,8 +157,9 @@ fn flush_once(
 /// cannot yet call `metrics.worker_thread_id(i)` to determine which worker index we are.
 /// By the time any waker calls `current_worker_id()`, at least one unpark or poll has occurred
 /// and TLS is guaranteed to be populated.
-fn register_hooks(
-    builder: &mut tokio::runtime::Builder,
+#[cfg(tokio_unstable)]
+fn add_dial9_hooks(
+    hooks: &mut TokioRuntimeHooks,
     ctx: &Arc<RuntimeContext>,
     shared: &Arc<SharedState>,
     control_tx: &crate::primitives::sync::mpsc::SyncSender<ControlCommand>,
@@ -170,37 +176,36 @@ fn register_hooks(
     let c4 = ctx.clone();
     let s4 = shared.clone();
 
-    builder
-        .on_thread_park(move || {
-            s1.if_enabled(|buf| {
-                let event = make_worker_park(&c1, &s1);
-                buf.record_encodable_event(&event);
-            });
-        })
-        .on_thread_unpark(move || {
-            s2.if_enabled(|buf| {
-                let event = make_worker_unpark(&c2, &s2);
-                buf.record_encodable_event(&event);
-            });
-        })
-        .on_before_task_poll(move |meta| {
-            s3.if_enabled(|buf| {
-                let task_id = TaskId::from(meta.id());
-                let location = meta.spawned_at();
-                let event = make_poll_start(&c3, &s3, location, task_id);
-                buf.record_encodable_event(&event);
-            });
-        })
-        .on_after_task_poll(move |_meta| {
-            s4.if_enabled(|buf| {
-                let event = make_poll_end(&c4, &s4);
-                buf.record_encodable_event(&event);
-            });
+    hooks.push_thread_park(move || {
+        s1.if_enabled(|buf| {
+            let event = make_worker_park(&c1, &s1);
+            buf.record_encodable_event(&event);
         });
+    });
+    hooks.push_thread_unpark(move || {
+        s2.if_enabled(|buf| {
+            let event = make_worker_unpark(&c2, &s2);
+            buf.record_encodable_event(&event);
+        });
+    });
+    hooks.push_task_before_poll(move |meta| {
+        s3.if_enabled(|buf| {
+            let task_id = TaskId::from(meta.id());
+            let location = meta.spawned_at();
+            let event = make_poll_start(&c3, &s3, location, task_id);
+            buf.record_encodable_event(&event);
+        });
+    });
+    hooks.push_task_after_poll(move |_meta| {
+        s4.if_enabled(|buf| {
+            let event = make_poll_end(&c4, &s4);
+            buf.record_encodable_event(&event);
+        });
+    });
 
     if task_tracking_enabled {
         let s5 = shared.clone();
-        builder.on_task_spawn(move |meta| {
+        hooks.push_task_spawn(move |meta| {
             s5.if_enabled(|buf| {
                 let task_id = TaskId::from(meta.id());
                 let location = meta.spawned_at();
@@ -215,7 +220,7 @@ fn register_hooks(
             });
         });
         let s6 = shared.clone();
-        builder.on_task_terminate(move |meta| {
+        hooks.push_task_terminate(move |meta| {
             s6.if_enabled(|buf| {
                 let task_id = TaskId::from(meta.id());
                 buf.record_encodable_event(&TaskTerminateEvent {
@@ -226,83 +231,181 @@ fn register_hooks(
         });
     }
 
-    // Unified on_thread_start / on_thread_stop. Tokio only stores one
-    // callback per hook, so any feature-gated work must live here rather
-    // than registering its own hook.
+    // Unified on_thread_start / on_thread_stop work stays in a single dial9
+    // callback so feature-gated additions preserve their relative order.
     let handle_for_tl = TelemetryHandle::enabled(shared.clone(), control_tx.clone());
     #[cfg(feature = "cpu-profiling")]
     let s_start = shared.clone();
     #[cfg(feature = "cpu-profiling")]
     let s_stop = shared.clone();
 
-    builder
-        .on_thread_start(move || {
-            // Install this thread's TelemetryHandle so user code can call
-            // `TelemetryHandle::current()` from anywhere on this thread.
-            CURRENT_HANDLE.with(|cell| {
-                *cell.borrow_mut() = Some(handle_for_tl.clone());
-            });
-
-            #[cfg(feature = "cpu-profiling")]
-            {
-                // Register as Blocking initially; worker threads will
-                // overwrite this to Worker(i) in resolve_worker_id.
-                // NOTE: `tokio::runtime::worker_index()` will always return `None` at this point
-                // so we can't utilize that here.
-                let tid = crate::telemetry::events::current_tid();
-                s_start
-                    .thread_roles
-                    .lock()
-                    .unwrap()
-                    .insert(tid, crate::telemetry::events::ThreadRole::Blocking);
-                // Sched event sampling is deferred to register_tid_if_needed(),
-                // which runs only for worker threads on their first poll/park.
-                // This avoids opening perf fds for blocking pool threads.
-
-                // Registers the current thread for the CPU-profiling fallback (ctimer).
-                // No-op when perf is the active backend (perf uses inherit).
-                let _ = dial9_perf_self_profile::register_current_thread();
-            }
-        })
-        .on_thread_stop(move || {
-            CURRENT_HANDLE.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-
-            #[cfg(feature = "cpu-profiling")]
-            {
-                let tid = crate::telemetry::events::current_tid();
-                s_stop.thread_roles.lock().unwrap().remove(&tid);
-                if let Ok(mut prof) = s_stop.sched_profiler.lock()
-                    && let Some(ref mut p) = *prof
-                {
-                    p.stop_tracking_current_thread();
-                }
-                dial9_perf_self_profile::unregister_current_thread();
-            }
+    hooks.push_thread_start(move || {
+        // Install this thread's TelemetryHandle so user code can call
+        // `TelemetryHandle::current()` from anywhere on this thread.
+        CURRENT_HANDLE.with(|cell| {
+            *cell.borrow_mut() = Some(handle_for_tl.clone());
         });
+
+        #[cfg(feature = "cpu-profiling")]
+        {
+            // Register as Blocking initially; worker threads will
+            // overwrite this to Worker(i) in resolve_worker_id.
+            // NOTE: `tokio::runtime::worker_index()` will always return `None` at this point
+            // so we can't utilize that here.
+            let tid = crate::telemetry::events::current_tid();
+            s_start
+                .thread_roles
+                .lock()
+                .unwrap()
+                .insert(tid, crate::telemetry::events::ThreadRole::Blocking);
+            // Sched event sampling is deferred to register_tid_if_needed(),
+            // which runs only for worker threads on their first poll/park.
+            // This avoids opening perf fds for blocking pool threads.
+
+            // Registers the current thread for the CPU-profiling fallback (ctimer).
+            // No-op when perf is the active backend (perf uses inherit).
+            let _ = dial9_perf_self_profile::register_current_thread();
+        }
+    });
+    hooks.push_thread_stop(move || {
+        CURRENT_HANDLE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+
+        #[cfg(feature = "cpu-profiling")]
+        {
+            let tid = crate::telemetry::events::current_tid();
+            s_stop.thread_roles.lock().unwrap().remove(&tid);
+            if let Ok(mut prof) = s_stop.sched_profiler.lock()
+                && let Some(ref mut p) = *prof
+            {
+                p.stop_tracking_current_thread();
+            }
+            dial9_perf_self_profile::unregister_current_thread();
+        }
+    });
 }
 
-/// Attach a runtime to an existing telemetry session: register hooks, build
-/// the runtime, reserve worker IDs, and push the context.
-fn attach_runtime(
+#[cfg(tokio_unstable)]
+enum PreparedRuntimeTelemetryInner {
+    Enabled {
+        ctx: Arc<RuntimeContext>,
+        shared: Arc<SharedState>,
+        control_tx: crate::primitives::sync::mpsc::SyncSender<ControlCommand>,
+        traced: crate::traced::TracedHandle,
+        task_tracking_enabled: bool,
+    },
+    Disabled,
+}
+
+/// A telemetry runtime attachment prepared before the Tokio runtime is built.
+///
+/// Add its dial9 hooks to a [`TokioRuntimeHooks`] collection with
+/// [`add_hooks`](Self::add_hooks), install those hooks on the Tokio builder,
+/// build the runtime, then call
+/// [`PreparedRuntimeTelemetryWithHooks::attach`] exactly once.
+#[cfg(tokio_unstable)]
+pub struct PreparedRuntimeTelemetry {
+    inner: PreparedRuntimeTelemetryInner,
+}
+
+#[cfg(tokio_unstable)]
+impl std::fmt::Debug for PreparedRuntimeTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRuntimeTelemetry")
+            .field(
+                "enabled",
+                &matches!(self.inner, PreparedRuntimeTelemetryInner::Enabled { .. }),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// A prepared runtime attachment after its hooks have been added.
+///
+/// This is a type-state marker proving that dial9 callbacks were appended to
+/// a [`TokioRuntimeHooks`] collection. It does not own or retain that hook
+/// collection; install the hooks on the Tokio builder before building the
+/// runtime, then consume this value with [`attach`](Self::attach).
+#[cfg(tokio_unstable)]
+pub struct PreparedRuntimeTelemetryWithHooks {
+    inner: PreparedRuntimeTelemetryInner,
+}
+
+#[cfg(tokio_unstable)]
+impl std::fmt::Debug for PreparedRuntimeTelemetryWithHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRuntimeTelemetryWithHooks")
+            .field(
+                "enabled",
+                &matches!(self.inner, PreparedRuntimeTelemetryInner::Enabled { .. }),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(tokio_unstable)]
+impl PreparedRuntimeTelemetry {
+    /// Append dial9's Tokio runtime callbacks to `hooks`.
+    ///
+    /// Application callbacks should already be present in `hooks`; dial9
+    /// appends its callbacks after them so the installed composed callbacks run
+    /// in insertion order.
+    pub fn add_hooks(self, hooks: &mut TokioRuntimeHooks) -> PreparedRuntimeTelemetryWithHooks {
+        if let PreparedRuntimeTelemetryInner::Enabled {
+            ctx,
+            shared,
+            control_tx,
+            traced: _,
+            task_tracking_enabled,
+        } = &self.inner
+        {
+            add_dial9_hooks(hooks, ctx, shared, control_tx, *task_tracking_enabled);
+        }
+
+        PreparedRuntimeTelemetryWithHooks { inner: self.inner }
+    }
+}
+
+#[cfg(tokio_unstable)]
+impl PreparedRuntimeTelemetryWithHooks {
+    /// Attach the prepared telemetry context to a built runtime.
+    ///
+    /// This is one-shot: it consumes the prepared value, reserves worker IDs,
+    /// publishes runtime metadata to the telemetry session, and returns a cheap
+    /// spawn helper for the supplied runtime.
+    pub fn attach(self, runtime: &tokio::runtime::Runtime) -> RuntimeTelemetryHandle {
+        match self.inner {
+            PreparedRuntimeTelemetryInner::Enabled {
+                ctx,
+                shared,
+                control_tx,
+                traced,
+                task_tracking_enabled: _,
+            } => {
+                attach_prepared_runtime(&shared, ctx, &control_tx, runtime);
+                RuntimeTelemetryHandle {
+                    runtime: runtime.handle().clone(),
+                    traced: Some(traced),
+                }
+            }
+            PreparedRuntimeTelemetryInner::Disabled => RuntimeTelemetryHandle {
+                runtime: runtime.handle().clone(),
+                traced: None,
+            },
+        }
+    }
+}
+
+/// Attach a built runtime to an existing telemetry session: reserve worker
+/// IDs, install caller-thread state, and publish the runtime context.
+#[cfg(tokio_unstable)]
+fn attach_prepared_runtime(
     shared: &Arc<SharedState>,
-    mut builder: tokio::runtime::Builder,
-    runtime_name: Option<String>,
+    ctx: Arc<RuntimeContext>,
     control_tx: &crate::primitives::sync::mpsc::SyncSender<ControlCommand>,
-    task_tracking_enabled: bool,
-) -> std::io::Result<tokio::runtime::Runtime> {
-    let ctx = Arc::new(RuntimeContext::new(runtime_name));
-    register_hooks(
-        &mut builder,
-        &ctx,
-        shared,
-        control_tx,
-        task_tracking_enabled,
-    );
-
-    let runtime = builder.build()?;
-
+    runtime: &tokio::runtime::Runtime,
+) {
     // Install the handle on the calling thread. For current_thread runtimes,
     // this thread IS the worker (block_on runs here), so the tracing layer
     // needs CURRENT_HANDLE to be set. Harmless for multi_thread runtimes.
@@ -337,8 +440,6 @@ fn attach_runtime(
     }
 
     shared.contexts.lock().unwrap().push(ctx);
-
-    Ok(runtime)
 }
 
 /// Cheap, cloneable handle for controlling telemetry from anywhere.
@@ -813,6 +914,33 @@ impl TelemetryGuard {
         }
     }
 
+    #[cfg(tokio_unstable)]
+    fn prepare_runtime(
+        &self,
+        runtime_name: Option<String>,
+        task_tracking_enabled: bool,
+    ) -> PreparedRuntimeTelemetry {
+        let (Some(shared), Some(control_tx), Some(traced)) = (
+            self.shared(),
+            self.control_tx(),
+            self.handle().traced_handle(),
+        ) else {
+            return PreparedRuntimeTelemetry {
+                inner: PreparedRuntimeTelemetryInner::Disabled,
+            };
+        };
+
+        PreparedRuntimeTelemetry {
+            inner: PreparedRuntimeTelemetryInner::Enabled {
+                ctx: Arc::new(RuntimeContext::new(runtime_name)),
+                shared: shared.clone(),
+                control_tx: control_tx.clone(),
+                traced,
+                task_tracking_enabled,
+            },
+        }
+    }
+
     /// Attach a tokio runtime to this telemetry session.
     ///
     /// Returns a builder that lets you configure per-runtime settings
@@ -1105,18 +1233,23 @@ impl<P, M> TracedRuntimeBuilder<P, M> {
         mut builder: tokio::runtime::Builder,
         guard: &TelemetryGuard,
     ) -> std::io::Result<tokio::runtime::Runtime> {
-        let (Some(shared), Some(control_tx)) = (guard.shared(), guard.control_tx()) else {
-            // Disabled guard: produce a plain tokio runtime with no
-            // telemetry hooks so attaching still works gracefully.
-            return builder.build();
-        };
-        attach_runtime(
-            shared,
-            builder,
-            self.runtime_name,
-            control_tx,
-            self.task_tracking_enabled,
-        )
+        #[cfg(tokio_unstable)]
+        {
+            let prepared = guard.prepare_runtime(self.runtime_name, self.task_tracking_enabled);
+            let mut hooks = TokioRuntimeHooks::default();
+            let prepared = prepared.add_hooks(&mut hooks);
+            hooks.install(&mut builder);
+
+            let runtime = builder.build()?;
+            let _runtime_handle = prepared.attach(&runtime);
+            Ok(runtime)
+        }
+
+        #[cfg(not(tokio_unstable))]
+        {
+            let _ = (self, guard);
+            builder.build()
+        }
     }
 
     fn into_state<Q, N>(self) -> TracedRuntimeBuilder<Q, N> {
@@ -1340,42 +1473,45 @@ impl<M> TracedRuntimeBuilder<HasTracePath, M> {
             return TracedRuntime::build_disabled(builder);
         }
 
-        let processors = assemble_processors(
+        #[cfg(tokio_unstable)]
+        {
+            let processors = assemble_processors(
+                #[cfg(feature = "cpu-profiling")]
+                self.cpu_profiling_config.is_some(),
+                self.pipeline,
+            );
+
+            let core_builder = TelemetryCore::builder()
+                .writer(writer)
+                .maybe_trace_path(self.trace_path)
+                .maybe_task_dump_config(self.task_dump_config)
+                .maybe_worker_poll_interval(self.worker_poll_interval)
+                .maybe_worker_metrics_sink(self.worker_metrics_sink)
+                .processors(processors)
+                .segment_metadata(self.segment_metadata);
+
             #[cfg(feature = "cpu-profiling")]
-            self.cpu_profiling_config.is_some(),
-            self.pipeline,
-        );
+            let core_builder = core_builder
+                .maybe_cpu_profiling(self.cpu_profiling_config)
+                .maybe_sched_events(self.sched_event_config);
 
-        let core_builder = TelemetryCore::builder()
-            .writer(writer)
-            .maybe_trace_path(self.trace_path)
-            .maybe_task_dump_config(self.task_dump_config)
-            .maybe_worker_poll_interval(self.worker_poll_interval)
-            .maybe_worker_metrics_sink(self.worker_metrics_sink)
-            .processors(processors)
-            .segment_metadata(self.segment_metadata);
+            let guard = core_builder.build()?;
+            let prepared = guard.prepare_runtime(self.runtime_name, self.task_tracking_enabled);
+            let mut hooks = TokioRuntimeHooks::default();
+            let prepared = prepared.add_hooks(&mut hooks);
+            let mut builder = builder;
+            hooks.install(&mut builder);
 
-        #[cfg(feature = "cpu-profiling")]
-        let core_builder = core_builder
-            .maybe_cpu_profiling(self.cpu_profiling_config)
-            .maybe_sched_events(self.sched_event_config);
+            let runtime = builder.build()?;
+            let _runtime_handle = prepared.attach(&runtime);
+            Ok((runtime, guard))
+        }
 
-        let guard = core_builder.build()?;
-        let control_tx = guard
-            .control_tx()
-            .expect("TelemetryCore::builder().build() always returns an enabled guard")
-            .clone();
-        let shared = guard
-            .shared()
-            .expect("TelemetryCore::builder().build() always returns an enabled guard");
-        let runtime = attach_runtime(
-            shared,
-            builder,
-            self.runtime_name,
-            &control_tx,
-            self.task_tracking_enabled,
-        )?;
-        Ok((runtime, guard))
+        #[cfg(not(tokio_unstable))]
+        {
+            let _ = (self, writer);
+            TracedRuntime::build_disabled(builder)
+        }
     }
 }
 
@@ -1451,6 +1587,18 @@ impl<'a> TraceRuntimeCoreBuilder<'a> {
         self
     }
 
+    /// Prepare telemetry hooks for a runtime that will be built later.
+    ///
+    /// Register application hooks in a [`TokioRuntimeHooks`] value first, call
+    /// [`PreparedRuntimeTelemetry::add_hooks`] to append dial9 hooks, install
+    /// the hook collection on the Tokio builder, build the runtime, then call
+    /// [`PreparedRuntimeTelemetryWithHooks::attach`].
+    #[cfg(tokio_unstable)]
+    pub fn prepare(self) -> PreparedRuntimeTelemetry {
+        self.guard
+            .prepare_runtime(Some(self.name), self.task_tracking)
+    }
+
     /// Install telemetry hooks, build the runtime, and reserve worker IDs.
     ///
     /// Returns the runtime and a [`RuntimeTelemetryHandle`] for spawning
@@ -1459,33 +1607,27 @@ impl<'a> TraceRuntimeCoreBuilder<'a> {
         self,
         mut builder: tokio::runtime::Builder,
     ) -> std::io::Result<(tokio::runtime::Runtime, RuntimeTelemetryHandle)> {
-        let (Some(shared), Some(control_tx), Some(traced)) = (
-            self.guard.shared(),
-            self.guard.control_tx(),
-            self.guard.handle().traced_handle(),
-        ) else {
-            // Disabled guard: build a plain tokio runtime and return a
-            // RuntimeTelemetryHandle that effectively short-circuits to
-            // tokio::spawn.
+        #[cfg(tokio_unstable)]
+        {
+            let prepared = self.prepare();
+            let mut hooks = TokioRuntimeHooks::default();
+            let prepared = prepared.add_hooks(&mut hooks);
+            hooks.install(&mut builder);
+
+            let runtime = builder.build()?;
+            let handle = prepared.attach(&runtime);
+            Ok((runtime, handle))
+        }
+
+        #[cfg(not(tokio_unstable))]
+        {
             let runtime = builder.build()?;
             let handle = RuntimeTelemetryHandle {
                 runtime: runtime.handle().clone(),
                 traced: None,
             };
-            return Ok((runtime, handle));
-        };
-        let runtime = attach_runtime(
-            shared,
-            builder,
-            Some(self.name),
-            control_tx,
-            self.task_tracking,
-        )?;
-        let handle = RuntimeTelemetryHandle {
-            runtime: runtime.handle().clone(),
-            traced: Some(traced),
-        };
-        Ok((runtime, handle))
+            Ok((runtime, handle))
+        }
     }
 }
 
@@ -2247,6 +2389,147 @@ mod tests {
         assert_eq!(INSTRUMENTED_SPAWN.with(|c| c.get()), 1);
         drop(outer);
         assert_eq!(INSTRUMENTED_SPAWN.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    #[cfg(tokio_unstable)]
+    fn prepared_disabled_runtime_keeps_app_hooks() {
+        let app_polls = Arc::new(AtomicU64::new(0));
+        let guard = TelemetryGuard::disabled();
+        let mut hooks = TokioRuntimeHooks::default();
+
+        {
+            let app_polls = app_polls.clone();
+            hooks.push_task_before_poll(move |_| {
+                app_polls.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+
+        let prepared = guard
+            .trace_runtime("disabled")
+            .prepare()
+            .add_hooks(&mut hooks);
+
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all();
+        hooks.install(&mut builder);
+        let runtime = builder.build().unwrap();
+        let handle = prepared.attach(&runtime);
+        assert!(handle.traced.is_none());
+
+        runtime.block_on(async {
+            tokio::spawn(async {}).await.unwrap();
+        });
+
+        assert!(
+            app_polls.load(Ordering::Relaxed) > 0,
+            "expected app poll hook to run on disabled prepared runtime"
+        );
+    }
+
+    #[test]
+    #[cfg(tokio_unstable)]
+    fn prepared_runtime_omits_task_hooks_when_task_tracking_disabled() {
+        let data = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let guard = TelemetryCore::builder()
+            .writer(CapturingWriter(data.clone()))
+            .build()
+            .unwrap();
+
+        let mut hooks = TokioRuntimeHooks::default();
+        let prepared = guard
+            .trace_runtime("no-task-tracking")
+            .task_tracking(false)
+            .prepare()
+            .add_hooks(&mut hooks);
+
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all();
+        hooks.install(&mut builder);
+        let runtime = builder.build().unwrap();
+        let handle = prepared.attach(&runtime);
+        guard.enable();
+
+        runtime.block_on(async {
+            for _ in 0..5 {
+                handle
+                    .spawn(async {
+                        tokio::task::yield_now().await;
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+
+        drop(handle);
+        drop(runtime);
+        guard.graceful_shutdown(Duration::from_secs(1)).unwrap();
+
+        let raw = data.lock().unwrap();
+        let events = crate::telemetry::format::decode_events(&raw).unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::telemetry::events::TelemetryEvent::PollStart { .. }
+            )),
+            "expected poll events with task tracking disabled"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                crate::telemetry::events::TelemetryEvent::TaskSpawn { .. }
+            )),
+            "task spawn events should not be recorded when task tracking is disabled"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                crate::telemetry::events::TelemetryEvent::TaskTerminate { .. }
+            )),
+            "task terminate events should not be recorded when task tracking is disabled"
+        );
+    }
+
+    #[test]
+    #[cfg(tokio_unstable)]
+    fn build_and_start_with_writer_still_records_events() {
+        let data = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all();
+
+        let (runtime, guard) = TracedRuntime::builder()
+            .with_task_tracking(true)
+            .build_and_start_with_writer(builder, CapturingWriter(data.clone()))
+            .unwrap();
+
+        runtime.block_on(async {
+            tokio::spawn(async {
+                tokio::task::yield_now().await;
+            })
+            .await
+            .unwrap();
+        });
+
+        drop(runtime);
+        guard.graceful_shutdown(Duration::from_secs(1)).unwrap();
+
+        let raw = data.lock().unwrap();
+        let events = crate::telemetry::format::decode_events(&raw).unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::telemetry::events::TelemetryEvent::PollStart { .. }
+            )),
+            "expected existing builder path to record PollStart"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::telemetry::events::TelemetryEvent::TaskSpawn { .. }
+            )),
+            "expected existing builder path to record TaskSpawn"
+        );
     }
 
     #[test]

@@ -21,6 +21,29 @@ use std::time::Duration;
 /// so concurrent tests would see each other's fds.
 static PERF_FD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn sched_events_supported() -> bool {
+    use dial9_perf_self_profile::{EventSource, PerfSampler, SamplerConfig, SamplingMode};
+
+    let mut sampler = match PerfSampler::new_per_thread(
+        SamplerConfig::default()
+            .event_source(EventSource::SwContextSwitches)
+            .sampling(SamplingMode::Period(1)),
+    ) {
+        Ok(sampler) => sampler,
+        Err(err) => {
+            eprintln!("skipping sched profiler fd test: sched perf events unavailable: {err}");
+            return false;
+        }
+    };
+
+    if let Err(err) = sampler.track_current_thread() {
+        eprintln!("skipping sched profiler fd test: cannot track current thread: {err}");
+        return false;
+    }
+
+    true
+}
+
 /// Count open perf_event fds specifically.
 fn count_perf_fds() -> usize {
     std::fs::read_dir("/proc/self/fd")
@@ -41,6 +64,10 @@ fn count_perf_fds() -> usize {
 #[test]
 fn sched_profiler_fds_bounded_with_many_blocking_threads() {
     let _lock = PERF_FD_TEST_LOCK.lock().unwrap();
+    if !sched_events_supported() {
+        return;
+    }
+
     let (writer, _events) = common::CapturingWriter::new();
 
     let num_workers = 2;
@@ -100,6 +127,10 @@ fn sched_profiler_fds_bounded_with_many_blocking_threads() {
 #[test]
 fn sched_profiler_fds_cleaned_up_on_shutdown() {
     let _lock = PERF_FD_TEST_LOCK.lock().unwrap();
+    if !sched_events_supported() {
+        return;
+    }
+
     assert_eq!(count_perf_fds(), 0, "no perf fds should exist before test");
 
     {

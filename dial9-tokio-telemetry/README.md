@@ -109,6 +109,7 @@ fn my_config() -> Dial9Config {
         })
         .build_or_disabled()
 }
+# }
 ```
 
 #### Instrumenting multiple runtimes
@@ -247,7 +248,7 @@ struct RequestCompleted {
     error_message: Option<String>,
 }
 
-# let handle: TelemetryHandle = todo!();
+# let handle = TelemetryHandle::disabled();
 record_event(
     RequestCompleted {
         timestamp_ns: clock_monotonic_ns(),

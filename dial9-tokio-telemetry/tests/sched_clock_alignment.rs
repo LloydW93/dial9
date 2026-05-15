@@ -11,8 +11,36 @@
 
 mod common;
 
+fn sched_events_supported() -> bool {
+    use dial9_perf_self_profile::{EventSource, PerfSampler, SamplerConfig, SamplingMode};
+
+    let mut sampler = match PerfSampler::new_per_thread(
+        SamplerConfig::default()
+            .event_source(EventSource::SwContextSwitches)
+            .sampling(SamplingMode::Period(1)),
+    ) {
+        Ok(sampler) => sampler,
+        Err(err) => {
+            eprintln!("skipping sched clock alignment test: sched perf events unavailable: {err}");
+            return false;
+        }
+    };
+
+    if let Err(err) = sampler.track_current_thread() {
+        eprintln!("skipping sched clock alignment test: cannot track current thread: {err}");
+        return false;
+    }
+
+    true
+}
+
 #[test]
 fn sched_event_timestamps_align_with_wall_clock() {
+    let _ = tracing_subscriber::fmt::try_init();
+    if !sched_events_supported() {
+        return;
+    }
+
     use dial9_tokio_telemetry::telemetry::TracedRuntime;
     use dial9_tokio_telemetry::telemetry::cpu_profile::SchedEventConfig;
     use dial9_tokio_telemetry::telemetry::{CpuSampleSource, TelemetryEvent, clock_monotonic_ns};

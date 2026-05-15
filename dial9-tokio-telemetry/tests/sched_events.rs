@@ -4,8 +4,35 @@
 
 mod common;
 
+fn sched_events_supported() -> bool {
+    use dial9_perf_self_profile::{EventSource, PerfSampler, SamplerConfig, SamplingMode};
+
+    let mut sampler = match PerfSampler::new_per_thread(
+        SamplerConfig::default()
+            .event_source(EventSource::SwContextSwitches)
+            .sampling(SamplingMode::Period(1)),
+    ) {
+        Ok(sampler) => sampler,
+        Err(err) => {
+            eprintln!("skipping sched events test: sched perf events unavailable: {err}");
+            return false;
+        }
+    };
+
+    if let Err(err) = sampler.track_current_thread() {
+        eprintln!("skipping sched events test: cannot track current thread: {err}");
+        return false;
+    }
+
+    true
+}
+
 #[test]
 fn sched_events_capture_context_switches() {
+    if !sched_events_supported() {
+        return;
+    }
+
     use dial9_tokio_telemetry::telemetry::CpuSampleSource;
     use dial9_tokio_telemetry::telemetry::TelemetryEvent;
     use dial9_tokio_telemetry::telemetry::TracedRuntime;
@@ -67,6 +94,10 @@ fn sched_events_capture_context_switches() {
 
 #[test]
 fn sched_events_sampling_reduces_count() {
+    if !sched_events_supported() {
+        return;
+    }
+
     use dial9_tokio_telemetry::telemetry::CpuSampleSource;
     use dial9_tokio_telemetry::telemetry::TelemetryEvent;
     use dial9_tokio_telemetry::telemetry::TracedRuntime;
